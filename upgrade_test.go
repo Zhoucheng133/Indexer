@@ -51,3 +51,20 @@ func TestNetworkRates(t *testing.T) {
 		t.Fatal("rate reported without a baseline")
 	}
 }
+
+func TestMetricWindow(t *testing.T) {
+	window := metricWindow{}
+	for i := int64(0); i < 70; i++ {
+		window = window.withSample(metricSample{Timestamp: i * 1000})
+	}
+	if len(window) != 60 || window[0].Timestamp != 10000 || window[59].Timestamp != 69000 {
+		t.Fatal("expected the last 60 ordered samples")
+	}
+	if got := window.recent(70000); len(got) != 59 || got[0].Timestamp != 11000 {
+		t.Fatal("history must expire by elapsed time")
+	}
+	next := window.withSample(metricSample{Timestamp: 130000})
+	if len(next) != 1 || len(window.recent(130000)) != 0 || window[0].Timestamp != 10000 {
+		t.Fatal("a sampling gap must expire old records and preserve published snapshots")
+	}
+}

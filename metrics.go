@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -14,13 +15,23 @@ import (
 	netstat "github.com/shirou/gopsutil/v4/net"
 )
 
+type metricSample struct {
+	Timestamp int64    `json:"timestamp"`
+	CPU       *float64 `json:"cpu"`
+	Memory    *float64 `json:"memory"`
+	Upload    *float64 `json:"upload"`
+	Download  *float64 `json:"download"`
+}
+
 type metrics struct {
-	OS       string   `json:"os"`
-	CPU      *float64 `json:"cpu"`
-	Memory   *float64 `json:"memory"`
-	Storage  *float64 `json:"storage"`
-	Upload   *float64 `json:"upload"`
-	Download *float64 `json:"download"`
+	metricSample
+	OS      string   `json:"os"`
+	Storage *float64 `json:"storage"`
+}
+
+type metricSnapshot struct {
+	current metrics
+	history metricWindow
 }
 
 type networkSample struct {
@@ -72,10 +83,29 @@ func networkRates(previous, current networkSample) (up, down *float64) {
 	return &u, &d
 }
 
+// Published windows are immutable so concurrent readers see a consistent sample set.
+type metricWindow []metricSample
+
+func (w metricWindow) recent(now int64) metricWindow {
+	cutoff := now - time.Minute.Milliseconds()
+	for len(w) > 0 && w[0].Timestamp <= cutoff {
+		w = w[1:]
+	}
+	return w
+}
+
+func (w metricWindow) withSample(sample metricSample) metricWindow {
+	w = w.recent(sample.Timestamp)
+	if len(w) >= 60 {
+		w = w[len(w)-59:]
+	}
+	return append(slices.Clone(w), sample)
+}
+
 // Share one sampling interval across all open dashboards.
 func metricsHandler(app *fiber.App, dir string) fiber.Handler {
-	var latest atomic.Pointer[metrics]
-	latest.Store(&metrics{OS: runtime.GOOS})
+	var snapshot atomic.Pointer[metricSnapshot]
+	snapshot.Store(&metricSnapshot{current: metrics{OS: runtime.GOOS}, history: metricWindow{}})
 	ctx, cancel := context.WithCancel(context.Background())
 	app.Hooks().OnPreShutdown(func() error { cancel(); return nil })
 	go func() {
@@ -83,7 +113,7 @@ func metricsHandler(app *fiber.App, dir string) fiber.Handler {
 		defer ticker.Stop()
 		var previous networkSample
 		for {
-			sample := &metrics{OS: runtime.GOOS}
+			sample := metrics{OS: runtime.GOOS}
 			current := readNetwork(ctx)
 			sample.Upload, sample.Download = networkRates(previous, current)
 			previous = current
@@ -96,7 +126,11 @@ func metricsHandler(app *fiber.App, dir string) fiber.Handler {
 			if v, err := disk.UsageWithContext(ctx, dir); err == nil {
 				sample.Storage = &v.UsedPercent
 			}
-			latest.Store(sample)
+			sample.Timestamp = time.Now().UnixMilli()
+			snapshot.Store(&metricSnapshot{
+				current: sample,
+				history: snapshot.Load().history.withSample(sample.metricSample),
+			})
 			select {
 			case <-ctx.Done():
 				return
@@ -104,5 +138,17 @@ func metricsHandler(app *fiber.App, dir string) fiber.Handler {
 			}
 		}
 	}()
-	return func(c fiber.Ctx) error { return c.JSON(latest.Load()) }
+	return func(c fiber.Ctx) error {
+		now := time.Now().UnixMilli()
+		state := snapshot.Load()
+		window := state.history.recent(now)
+		latest := metrics{OS: runtime.GOOS}
+		if len(window) > 0 {
+			latest = state.current
+		}
+		if c.Query("history") == "1" {
+			return c.JSON(fiber.Map{"current": latest, "samples": window, "windowEnd": now})
+		}
+		return c.JSON(latest)
+	}
 }
