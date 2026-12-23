@@ -132,3 +132,55 @@ func TestLocalFileListingOmitsLinks(t *testing.T) {
 		t.Fatalf("unexpected listing: %d %s", response.StatusCode, body)
 	}
 }
+
+func TestLocalFilePreview(t *testing.T) {
+	client := newTestClient(t)
+	video := []byte("0123456789")
+	for name, data := range map[string][]byte{"Clip.MP4": video, "notes.txt": []byte("notes")} {
+		if err := os.WriteFile(filepath.Join(client.filesDir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	preview := func(name, byteRange string, status int) (*http.Response, string) {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/api/files/preview?"+url.Values{"path": {name}}.Encode(), nil)
+		if byteRange != "" {
+			req.Header.Set("Range", byteRange)
+		}
+		if client.cookie != nil {
+			req.AddCookie(client.cookie)
+		}
+		resp, err := client.app.Test(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != status {
+			t.Fatalf("got %d, want %d: %s", resp.StatusCode, status, body)
+		}
+		return resp, string(body)
+	}
+	preview("Clip.MP4", "", 401)
+	response, _ := client.request(t, "POST", "/api/auth/register", `{"username":"owner","password":"preview-test","confirmPassword":"preview-test"}`)
+	if response.StatusCode != 200 {
+		t.Fatal(response.StatusCode)
+	}
+	response, body := preview("Clip.MP4", "", 200)
+	if body != string(video) || response.Header.Get("Content-Type") != "video/mp4" ||
+		response.Header.Get("Content-Disposition") != "inline" || response.Header.Get("Accept-Ranges") != "bytes" {
+		t.Fatalf("unexpected preview: %v, %q", response.Header, body)
+	}
+	response, body = preview("Clip.MP4", "bytes=2-5", 206)
+	if body != "2345" || response.Header.Get("Content-Range") != "bytes 2-5/10" {
+		t.Fatalf("unexpected partial preview: %v, %q", response.Header, body)
+	}
+	response, _ = preview("Clip.MP4", "bytes=20-", 416)
+	if response.Header.Get("Content-Range") != "bytes */10" {
+		t.Fatalf("unexpected range response: %v", response.Header)
+	}
+	preview("notes.txt", "", 415)
+}

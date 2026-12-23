@@ -33,6 +33,7 @@ type fileEntry struct {
 func (m *fileManager) registerRoutes(router fiber.Router) {
 	router.Get("/files", m.route(m.list))
 	router.Get("/files/download", m.route(m.download))
+	router.Get("/files/preview", m.route(m.preview))
 	router.Post("/files/upload", m.route(m.upload))
 	router.Post("/files/directories", m.route(m.createDirectory))
 	router.Patch("/files", m.route(m.rename))
