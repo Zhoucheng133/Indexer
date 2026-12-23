@@ -33,8 +33,10 @@ CREATE TABLE IF NOT EXISTS sites (
 );`
 
 type server struct {
-	db      *sql.DB
-	dataDir string
+	db          *sql.DB
+	dataDir     string
+	filesDir    string
+	frontendDir string
 }
 
 func openDatabase(dir string) (*sql.DB, error) {
@@ -75,7 +77,7 @@ func initializeSchema(db *sql.DB) error {
 }
 
 func (s server) app() *fiber.App {
-	app := fiber.New(fiber.Config{BodyLimit: maxIconSize + 32*1024, ErrorHandler: func(c fiber.Ctx, err error) error {
+	app := fiber.New(fiber.Config{BodyLimit: maxIconSize + 32*1024, StreamRequestBody: true, ErrorHandler: func(c fiber.Ctx, err error) error {
 		var e *fiber.Error
 		if errors.As(err, &e) {
 			return c.Status(e.Code).JSON(fiber.Map{"error": e.Message})
@@ -104,14 +106,24 @@ func (s server) app() *fiber.App {
 	private.Delete("/sites/:id", s.deleteSite)
 	private.Get("/sites/:id/icon", s.siteIcon)
 	private.Get("/metrics", metricsHandler(app, s.dataDir))
-	app.Get("/login", func(c fiber.Ctx) error { return c.SendFile("frontend/dist/index.html") })
-	app.Get("/register", func(c fiber.Ctx) error { return c.SendFile("frontend/dist/index.html") })
-	app.Use("/", static.New("frontend/dist"))
+	(&fileManager{directory: s.filesDir}).registerRoutes(private)
+	index := filepath.Join(s.frontendDir, "index.html")
+	app.Get("/login", func(c fiber.Ctx) error { return c.SendFile(index) })
+	app.Get("/register", func(c fiber.Ctx) error { return c.SendFile(index) })
+	app.Use("/", static.New(s.frontendDir))
 	return app
 }
 
 func main() {
-	dir := "db"
+	workingDir, err := os.Getwd()
+	if err != nil {
+		log.Fatal(err)
+	}
+	dir := filepath.Join(workingDir, "db")
+	filesDir := filepath.Join(workingDir, "data")
+	if err := os.MkdirAll(filesDir, 0700); err != nil {
+		log.Fatal(err)
+	}
 	db, err := openDatabase(dir)
 	if err != nil {
 		log.Fatal(err)
@@ -121,7 +133,8 @@ func main() {
 	if address == "" {
 		address = "127.0.0.1:3000"
 	}
-	if err := (server{db: db, dataDir: dir}).app().Listen(address); err != nil {
+	s := server{db: db, dataDir: dir, filesDir: filesDir, frontendDir: filepath.Join(workingDir, "frontend", "dist")}
+	if err := s.app().Listen(address); err != nil {
 		log.Fatal(err)
 	}
 }

@@ -14,8 +14,9 @@ import (
 )
 
 type testClient struct {
-	app    *fiber.App
-	cookie *http.Cookie
+	app      *fiber.App
+	cookie   *http.Cookie
+	filesDir string
 }
 
 func newTestClient(t *testing.T) *testClient {
@@ -26,13 +27,14 @@ func newTestClient(t *testing.T) *testClient {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	app := (server{db: db, dataDir: dataDir}).app()
+	filesDir := t.TempDir()
+	app := (server{db: db, dataDir: dataDir, filesDir: filesDir, frontendDir: "frontend/dist"}).app()
 	t.Cleanup(func() {
 		if err := app.Shutdown(); err != nil {
 			t.Error(err)
 		}
 	})
-	return &testClient{app: app}
+	return &testClient{app: app, filesDir: filesDir}
 }
 
 func (client *testClient) request(t *testing.T, method, path, body string) (*http.Response, string) {
