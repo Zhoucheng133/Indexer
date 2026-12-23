@@ -1,13 +1,105 @@
 package main
 
-import "github.com/gofiber/fiber/v3"
+import (
+	"database/sql"
+	"errors"
+	"log"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/limiter"
+	"github.com/gofiber/fiber/v3/middleware/static"
+	_ "github.com/mattn/go-sqlite3"
+)
+
+const schema = `
+CREATE TABLE IF NOT EXISTS users (
+	id INTEGER PRIMARY KEY CHECK(id = 1),
+	username TEXT NOT NULL,
+	password_hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+	token_hash BLOB PRIMARY KEY NOT NULL,
+	expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sites (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL,
+	url TEXT NOT NULL,
+	category TEXT NOT NULL DEFAULT '',
+	description TEXT NOT NULL DEFAULT ''
+);`
+
+type server struct {
+	db      *sql.DB
+	dataDir string
+}
+
+func openDatabase(dir string) (*sql.DB, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite3", filepath.Join(dir, "indexer.sqlite")+"?_busy_timeout=5000&_journal_mode=WAL")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func (s server) app() *fiber.App {
+	app := fiber.New(fiber.Config{BodyLimit: 32 * 1024, ErrorHandler: func(c fiber.Ctx, err error) error {
+		var e *fiber.Error
+		if errors.As(err, &e) {
+			return c.Status(e.Code).JSON(fiber.Map{"error": e.Message})
+		}
+		log.Printf("request failed: %v", err)
+		return c.Status(500).JSON(fiber.Map{"error": "服务暂时不可用，请稍后重试"})
+	}})
+	api := app.Group("/api", func(c fiber.Ctx) error {
+		c.Set("Cache-Control", "no-store")
+		// Cross-origin browser requests cannot set this header without a CORS preflight.
+		if c.Method() != "GET" && c.Get("X-Requested-With") != "Indexer" {
+			return fiber.NewError(403, "请求来源无效")
+		}
+		return c.Next()
+	})
+	limit := limiter.New(limiter.Config{Max: 10, Expiration: time.Minute, SkipSuccessfulRequests: true,
+		LimitReached: func(c fiber.Ctx) error { return fiber.NewError(429, "尝试次数过多，请稍后再试") }})
+	api.Get("/auth/status", s.status)
+	api.Post("/auth/register", limit, s.register)
+	api.Post("/auth/login", limit, s.login)
+	private := api.Group("", s.requireSession)
+	private.Post("/auth/logout", s.logout)
+	private.Get("/sites", s.listSites)
+	private.Post("/sites", s.saveSite)
+	private.Put("/sites/:id", s.saveSite)
+	private.Delete("/sites/:id", s.deleteSite)
+	private.Get("/metrics", s.metrics)
+	app.Get("/login", func(c fiber.Ctx) error { return c.SendFile("frontend/dist/index.html") })
+	app.Get("/register", func(c fiber.Ctx) error { return c.SendFile("frontend/dist/index.html") })
+	app.Use("/", static.New("frontend/dist"))
+	return app
+}
 
 func main() {
-	app := fiber.New()
-
-	app.Get("/", func(c fiber.Ctx) error {
-		return c.SendString("Hello, World!")
-	})
-
-	app.Listen(":3000")
+	dir := "db"
+	db, err := openDatabase(dir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+	address := os.Getenv("LISTEN_ADDR")
+	if address == "" {
+		address = "127.0.0.1:3000"
+	}
+	if err := (server{db: db, dataDir: dir}).app().Listen(address); err != nil {
+		log.Fatal(err)
+	}
 }
