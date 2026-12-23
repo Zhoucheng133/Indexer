@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS sites (
 	name TEXT NOT NULL,
 	url TEXT NOT NULL,
 	category TEXT NOT NULL DEFAULT '',
-	description TEXT NOT NULL DEFAULT ''
+	icon TEXT NOT NULL DEFAULT ''
 );`
 
 type server struct {
@@ -46,15 +46,36 @@ func openDatabase(dir string) (*sql.DB, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema); err != nil {
+	if err := initializeSchema(db); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return db, nil
 }
 
+func initializeSchema(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(schema); err != nil {
+		return err
+	}
+	var hasIcon bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('sites') WHERE name='icon')").Scan(&hasIcon); err != nil {
+		return err
+	}
+	if !hasIcon {
+		if _, err := tx.Exec("ALTER TABLE sites ADD COLUMN icon TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s server) app() *fiber.App {
-	app := fiber.New(fiber.Config{BodyLimit: 32 * 1024, ErrorHandler: func(c fiber.Ctx, err error) error {
+	app := fiber.New(fiber.Config{BodyLimit: maxIconSize + 32*1024, ErrorHandler: func(c fiber.Ctx, err error) error {
 		var e *fiber.Error
 		if errors.As(err, &e) {
 			return c.Status(e.Code).JSON(fiber.Map{"error": e.Message})
@@ -81,7 +102,8 @@ func (s server) app() *fiber.App {
 	private.Post("/sites", s.saveSite)
 	private.Put("/sites/:id", s.saveSite)
 	private.Delete("/sites/:id", s.deleteSite)
-	private.Get("/metrics", s.metrics)
+	private.Get("/sites/:id/icon", s.siteIcon)
+	private.Get("/metrics", metricsHandler(app, s.dataDir))
 	app.Get("/login", func(c fiber.Ctx) error { return c.SendFile("frontend/dist/index.html") })
 	app.Get("/register", func(c fiber.Ctx) error { return c.SendFile("frontend/dist/index.html") })
 	app.Use("/", static.New("frontend/dist"))

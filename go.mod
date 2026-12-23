@@ -8,6 +8,7 @@ require (
 	github.com/mattn/go-sqlite3 v1.14.45
 	github.com/shirou/gopsutil/v4 v4.26.10
 	golang.org/x/crypto v0.61.0
+	golang.org/x/image v0.46.0
 )
 
 require (

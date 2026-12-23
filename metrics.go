@@ -1,25 +1,108 @@
 package main
 
 import (
+	"context"
+	"net"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/mem"
+	netstat "github.com/shirou/gopsutil/v4/net"
 )
 
-func (s server) metrics(c fiber.Ctx) error {
-	result := fiber.Map{"cpu": nil, "memory": nil, "storage": nil, "os": runtime.GOOS}
-	if values, err := cpu.Percent(250*time.Millisecond, false); err == nil && len(values) > 0 {
-		result["cpu"] = values[0]
+type metrics struct {
+	OS       string   `json:"os"`
+	CPU      *float64 `json:"cpu"`
+	Memory   *float64 `json:"memory"`
+	Storage  *float64 `json:"storage"`
+	Upload   *float64 `json:"upload"`
+	Download *float64 `json:"download"`
+}
+
+type networkSample struct {
+	timestamp  time.Time
+	interfaces map[string]netstat.IOCountersStat
+}
+
+func readNetwork(ctx context.Context) networkSample {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return networkSample{}
 	}
-	if v, err := mem.VirtualMemory(); err == nil {
-		result["memory"] = v.UsedPercent
+	counters, err := netstat.IOCountersWithContext(ctx, true)
+	if err != nil {
+		return networkSample{}
 	}
-	if v, err := disk.Usage(s.dataDir); err == nil {
-		result["storage"] = v.UsedPercent
+	active := make(map[string]bool, len(interfaces))
+	for _, iface := range interfaces {
+		active[iface.Name] = iface.Flags&net.FlagUp != 0 && iface.Flags&net.FlagLoopback == 0
 	}
-	return c.JSON(result)
+	sample := networkSample{time.Now(), make(map[string]netstat.IOCountersStat)}
+	for _, counter := range counters {
+		if active[counter.Name] {
+			sample.interfaces[counter.Name] = counter
+		}
+	}
+	return sample
+}
+
+func networkRates(previous, current networkSample) (up, down *float64) {
+	seconds := current.timestamp.Sub(previous.timestamp).Seconds()
+	if seconds <= 0 || previous.interfaces == nil || current.interfaces == nil {
+		return nil, nil
+	}
+	var sent, received uint64
+	for name, counter := range current.interfaces {
+		old, ok := previous.interfaces[name]
+		if !ok {
+			continue
+		}
+		if counter.BytesSent >= old.BytesSent {
+			sent += counter.BytesSent - old.BytesSent
+		}
+		if counter.BytesRecv >= old.BytesRecv {
+			received += counter.BytesRecv - old.BytesRecv
+		}
+	}
+	u, d := float64(sent)/seconds, float64(received)/seconds
+	return &u, &d
+}
+
+// Share one sampling interval across all open dashboards.
+func metricsHandler(app *fiber.App, dir string) fiber.Handler {
+	var latest atomic.Pointer[metrics]
+	latest.Store(&metrics{OS: runtime.GOOS})
+	ctx, cancel := context.WithCancel(context.Background())
+	app.Hooks().OnPreShutdown(func() error { cancel(); return nil })
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		var previous networkSample
+		for {
+			sample := &metrics{OS: runtime.GOOS}
+			current := readNetwork(ctx)
+			sample.Upload, sample.Download = networkRates(previous, current)
+			previous = current
+			if v, err := cpu.PercentWithContext(ctx, 0, false); err == nil && len(v) > 0 {
+				sample.CPU = &v[0]
+			}
+			if v, err := mem.VirtualMemoryWithContext(ctx); err == nil {
+				sample.Memory = &v.UsedPercent
+			}
+			if v, err := disk.UsageWithContext(ctx, dir); err == nil {
+				sample.Storage = &v.UsedPercent
+			}
+			latest.Store(sample)
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return func(c fiber.Ctx) error { return c.JSON(latest.Load()) }
 }
