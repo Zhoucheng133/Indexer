@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"indexer/internal/files"
+
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/limiter"
 	"github.com/gofiber/fiber/v3/middleware/static"
@@ -35,7 +37,7 @@ CREATE TABLE IF NOT EXISTS sites (
 type server struct {
 	db          *sql.DB
 	dataDir     string
-	filesDir    string
+	filesRoot   *os.Root
 	frontendDir string
 }
 
@@ -106,7 +108,7 @@ func (s server) app() *fiber.App {
 	private.Delete("/sites/:id", s.deleteSite)
 	private.Get("/sites/:id/icon", s.siteIcon)
 	private.Get("/metrics", metricsHandler(app, s.dataDir))
-	(&fileManager{directory: s.filesDir}).registerRoutes(private)
+	files.Register(private, s.filesRoot)
 	index := filepath.Join(s.frontendDir, "index.html")
 	app.Get("/login", func(c fiber.Ctx) error { return c.SendFile(index) })
 	app.Get("/register", func(c fiber.Ctx) error { return c.SendFile(index) })
@@ -124,6 +126,11 @@ func main() {
 	if err := os.MkdirAll(filesDir, 0700); err != nil {
 		log.Fatal(err)
 	}
+	filesRoot, err := os.OpenRoot(filesDir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer filesRoot.Close()
 	db, err := openDatabase(dir)
 	if err != nil {
 		log.Fatal(err)
@@ -133,7 +140,7 @@ func main() {
 	if address == "" {
 		address = "127.0.0.1:3000"
 	}
-	s := server{db: db, dataDir: dir, filesDir: filesDir, frontendDir: filepath.Join(workingDir, "frontend", "dist")}
+	s := server{db: db, dataDir: dir, filesRoot: filesRoot, frontendDir: filepath.Join(workingDir, "frontend", "dist")}
 	if err := s.app().Listen(address); err != nil {
 		log.Fatal(err)
 	}

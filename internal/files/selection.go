@@ -1,15 +1,13 @@
-package main
+package files
 
 import (
 	"crypto/rand"
 	"errors"
-	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/gofiber/fiber/v3"
 )
@@ -56,24 +54,24 @@ func validateEntries(root *os.Root, parent string, names []string) error {
 	return nil
 }
 
-func (m *fileManager) removeSelection(c fiber.Ctx, root *os.Root, parent string) error {
+func (m *manager) removeSelection(c fiber.Ctx, parent string) error {
 	names, err := readSelection(c)
 	if err != nil {
 		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := validateEntries(root, parent, names); err != nil {
+	if err := validateEntries(m.root, parent, names); err != nil {
 		return err
 	}
-	if err := removeEntries(root, parent, names); err != nil {
+	if err := removeEntries(m.root, parent, names); err != nil {
 		return err
 	}
 	return c.SendStatus(204)
 }
 
 func removeEntries(root *os.Root, parent string, names []string) error {
-	staging := path.Join(parent, uploadPrefix+rand.Text())
+	staging := path.Join(parent, stagingPrefix+rand.Text())
 	stagingPath := filepath.FromSlash(staging)
 	if err := root.Mkdir(stagingPath, 0700); err != nil {
 		return err
@@ -91,62 +89,4 @@ func removeEntries(root *os.Root, parent string, names []string) error {
 		return errors.Join(err, moveFiles(root, staging, parent, entryNames(items)))
 	}
 	return nil
-}
-
-type batchDownload struct {
-	parent  string
-	names   []string
-	expires time.Time
-}
-
-func (m *fileManager) prepareDownload(c fiber.Ctx, root *os.Root, parent string) error {
-	names, err := readSelection(c)
-	if err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := validateEntries(root, parent, names); err != nil {
-		return err
-	}
-	now := time.Now()
-	for id, selection := range m.downloads {
-		if !now.Before(selection.expires) {
-			delete(m.downloads, id)
-		}
-	}
-	if len(m.downloads) >= 32 {
-		return fiber.NewError(429, "待下载的任务过多，请稍后重试")
-	}
-	if m.downloads == nil {
-		m.downloads = make(map[string]batchDownload)
-	}
-	id := rand.Text()
-	m.downloads[id] = batchDownload{parent: strings.Clone(parent), names: names, expires: now.Add(time.Minute)}
-	return c.JSON(fiber.Map{"url": "/api/files/downloads/" + id})
-}
-
-func (m *fileManager) downloadSelection(c fiber.Ctx, root *os.Root, _ string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	id := c.Params("id")
-	selection, ok := m.downloads[id]
-	delete(m.downloads, id)
-	if !ok || !time.Now().Before(selection.expires) {
-		return fiber.NewError(410, "下载链接已失效，请重新下载")
-	}
-	if err := validateEntries(root, selection.parent, selection.names); err != nil {
-		return err
-	}
-	folder, err := root.OpenRoot(filepath.FromSlash(selection.parent))
-	if err != nil {
-		return err
-	}
-	setDownloadHeaders(c, "选中文件.zip", "application/zip")
-	reader, writer := io.Pipe()
-	go func() {
-		defer folder.Close()
-		writer.CloseWithError(zipEntries(writer, folder.FS(), "", selection.names))
-	}()
-	return c.SendStream(reader)
 }

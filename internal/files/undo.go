@@ -1,4 +1,4 @@
-package main
+package files
 
 import (
 	"io/fs"
@@ -16,7 +16,7 @@ type transferUndo struct {
 	copies                           map[string]fs.FileInfo
 }
 
-func (m *fileManager) undoTransfer(c fiber.Ctx, root *os.Root, _ string) error {
+func (m *manager) undoTransfer(c fiber.Ctx, _ string) error {
 	var input struct{ ID string }
 	if err := c.Bind().JSON(&input); err != nil || input.ID == "" {
 		return fiber.NewError(400, "缺少要撤销的操作")
@@ -27,27 +27,27 @@ func (m *fileManager) undoTransfer(c fiber.Ctx, root *os.Root, _ string) error {
 	if undo == nil || undo.id != input.ID {
 		return fiber.NewError(410, "该操作已无法撤销")
 	}
-	if !sameDirectoryAt(root, undo.destination, undo.targetDirectory) {
+	if !sameDirectoryAt(m.root, undo.destination, undo.targetDirectory) {
 		return fiber.NewError(409, "目标文件夹已变更，无法撤销")
 	}
 	if undo.kind == "move" {
-		if !sameDirectoryAt(root, undo.source, undo.sourceDirectory) {
+		if !sameDirectoryAt(m.root, undo.source, undo.sourceDirectory) {
 			return fiber.NewError(409, "原文件夹已变更，无法撤销")
 		}
 		for i, name := range undo.names {
-			current, err := visibleFile(root, path.Join(undo.destination, name))
+			current, err := visibleFile(m.root, path.Join(undo.destination, name))
 			if err != nil || !os.SameFile(current, undo.moved[i]) {
 				return fiber.NewError(409, "已移动的项目发生变更，无法撤销")
 			}
-			if err := checkVacant(root, path.Join(undo.source, name)); err != nil {
+			if err := checkVacant(m.root, path.Join(undo.source, name)); err != nil {
 				return err
 			}
 		}
-		if err := moveFiles(root, undo.destination, undo.source, undo.names); err != nil {
+		if err := moveFiles(m.root, undo.destination, undo.source, undo.names); err != nil {
 			return err
 		}
 	} else {
-		folder, err := root.OpenRoot(undo.destination)
+		folder, err := m.root.OpenRoot(undo.destination)
 		if err != nil {
 			return err
 		}

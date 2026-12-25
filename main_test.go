@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,7 +29,12 @@ func newTestClient(t *testing.T) *testClient {
 	}
 	t.Cleanup(func() { db.Close() })
 	filesDir := t.TempDir()
-	app := (server{db: db, dataDir: dataDir, filesDir: filesDir, frontendDir: "frontend/dist"}).app()
+	filesRoot, err := os.OpenRoot(filesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { filesRoot.Close() })
+	app := (server{db: db, dataDir: dataDir, filesRoot: filesRoot, frontendDir: "frontend/dist"}).app()
 	t.Cleanup(func() {
 		if err := app.Shutdown(); err != nil {
 			t.Error(err)

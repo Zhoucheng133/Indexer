@@ -4,6 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"image"
+	"image/png"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -14,6 +16,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"indexer/internal/files"
 )
 
 func TestLocalFileLifecycle(t *testing.T) {
@@ -78,7 +82,7 @@ func TestLocalFileLifecycle(t *testing.T) {
 		t.Fatal("original file contents changed")
 	}
 
-	var entries []fileEntry
+	var entries []files.Entry
 	body = request("GET", "", "相册", "", 200)
 	if err := json.Unmarshal([]byte(body), &entries); err != nil || len(entries) != 2 ||
 		entries[0].Name != "备份" || !entries[0].Directory || entries[1].Name != "note.txt" || entries[1].Size != 5 {
@@ -203,7 +207,7 @@ func TestLocalFileTransfer(t *testing.T) {
 	}
 	apply := func(kind, source, destination string, want int, names ...string) {
 		t.Helper()
-		body, err := json.Marshal(fileTransfer{Kind: kind, Source: source, Names: names})
+		body, err := json.Marshal(files.Transfer{Kind: kind, Source: source, Names: names})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -359,8 +363,76 @@ func TestLocalFileBatchDownloadAndDelete(t *testing.T) {
 	request("GET", "/api/files/download?path=%E8%B5%84%E6%96%99/nested.txt", "", 200)
 	request("DELETE", "/api/files/selection", selection, 204)
 	_, body = request("GET", "/api/files", "", 200)
-	var entries []fileEntry
+	var entries []files.Entry
 	if err := json.Unmarshal([]byte(body), &entries); err != nil || len(entries) != 1 || entries[0].Name != "keep.txt" {
 		t.Fatalf("unexpected listing after batch deletion: %s", body)
+	}
+}
+
+func TestTextPreview(t *testing.T) {
+	client := newTestClient(t)
+	get := func(path string) (*http.Response, string) {
+		t.Helper()
+		return client.request(t, "GET", "/api/files/preview?format=text&path="+url.QueryEscape(path), "")
+	}
+	if resp, _ := get("doc.html"); resp.StatusCode != 401 {
+		t.Fatal(resp.StatusCode)
+	}
+	client.request(t, "POST", "/api/auth/register", `{"username":"owner","password":"preview-test","confirmPassword":"preview-test"}`)
+	const markup = "<b>文本</b>"
+	prefix := strings.Repeat("a", (1<<20)-1)
+	for name, data := range map[string]string{"doc.html": markup, "long.txt": prefix + "文字", "binary.txt": "a\x00b", ".indexer-upload-test": "pending"} {
+		if err := os.WriteFile(filepath.Join(client.filesDir, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resp, body := get("doc.html")
+	if resp.StatusCode != 200 || body != markup || resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" || resp.Header.Get("X-Content-Type-Options") != "nosniff" || resp.Header.Get("X-Preview-Truncated") != "" {
+		t.Fatalf("unexpected text response: %v %q", resp.Header, body)
+	}
+	resp, body = get("long.txt")
+	if body != prefix || resp.Header.Get("X-Preview-Truncated") != "true" {
+		t.Fatalf("bad truncation at %d", len(body))
+	}
+	for name, status := range map[string]int{"binary.txt": 415, ".": 415, "../doc.html": 400, ".indexer-upload-test": 400, "missing": 404} {
+		if resp, _ := get(name); resp.StatusCode != status {
+			t.Errorf("%s: got %d want %d", name, resp.StatusCode, status)
+		}
+	}
+}
+
+func TestGridThumbnail(t *testing.T) {
+	client := newTestClient(t)
+	const endpoint = "/api/files/thumbnail?path="
+	if resp, _ := client.request(t, "GET", endpoint+"photo.PNG", ""); resp.StatusCode != 401 {
+		t.Fatal(resp.StatusCode)
+	}
+	client.request(t, "POST", "/api/auth/register", `{"username":"owner","password":"thumbnail-test","confirmPassword":"thumbnail-test"}`)
+	var picture bytes.Buffer
+	if err := png.Encode(&picture, image.NewRGBA(image.Rect(0, 0, 900, 450))); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{
+		"photo.PNG": picture.Bytes(), "broken.png": []byte("broken"), "doc.html": []byte("<b>" + strings.Repeat("a", 1020) + "测试"),
+	} {
+		if err := os.WriteFile(filepath.Join(client.filesDir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for url, width := range map[string]int{endpoint + "photo.PNG": 360, "/api/files/preview?path=photo.PNG": 900} {
+		resp, data := client.request(t, "GET", url, "")
+		cfg, err := png.DecodeConfig(strings.NewReader(data))
+		if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "image/png" || err != nil || cfg.Width != width || cfg.Height != width/2 {
+			t.Errorf("%s: %d, %+v, %v", url, resp.StatusCode, cfg, err)
+		}
+	}
+	resp, body := client.request(t, "GET", endpoint+"doc.html&format=text", "")
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" || body != "<b>"+strings.Repeat("a", 1020) {
+		t.Errorf("unexpected text snippet: %d, length %d", resp.StatusCode, len(body))
+	}
+	for name, status := range map[string]int{"doc.html": 415, "broken.png": 415, "../photo.PNG": 400, ".indexer-upload-test.png": 400, "missing.jpg": 404} {
+		if resp, _ := client.request(t, "GET", endpoint+name, ""); resp.StatusCode != status {
+			t.Errorf("%s: got %d want %d", name, resp.StatusCode, status)
+		}
 	}
 }
