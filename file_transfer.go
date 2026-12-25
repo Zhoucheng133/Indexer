@@ -72,7 +72,7 @@ func (m *fileManager) upload(c fiber.Ctx, root *os.Root, parent string) error {
 	if !os.SameFile(directory, current) {
 		return fiber.NewError(409, "目标文件夹已变更，请重新选择")
 	}
-	if err := publishUpload(target, staging, items); err != nil {
+	if err := publishStagedEntries(target, staging, items); err != nil {
 		return err
 	}
 	return c.SendStatus(201)
@@ -131,13 +131,9 @@ func saveUploadFile(stage *os.Root, name string, body io.Reader) error {
 	return closeErr
 }
 
-func publishUpload(target *os.Root, staging string, items []fs.DirEntry) error {
+func publishStagedEntries(target *os.Root, staging string, items []fs.DirEntry) error {
 	for _, item := range items {
-		_, err := target.Lstat(item.Name())
-		if err == nil {
-			return fiber.NewError(409, "已存在同名项目「"+item.Name()+"」")
-		}
-		if !errors.Is(err, fs.ErrNotExist) {
+		if err := checkVacant(target, item.Name()); err != nil {
 			return err
 		}
 	}
@@ -173,7 +169,7 @@ func (m *fileManager) download(c fiber.Ctx, root *os.Root, name string) error {
 		reader, writer := io.Pipe()
 		go func() {
 			defer folder.Close()
-			writer.CloseWithError(zipDirectory(writer, folder.FS(), base))
+			writer.CloseWithError(zipEntries(writer, folder.FS(), base, []string{"."}))
 		}()
 		return c.SendStream(reader)
 	}
@@ -191,9 +187,9 @@ func setDownloadHeaders(c fiber.Ctx, name, contentType string) {
 	c.Set("X-Content-Type-Options", "nosniff")
 }
 
-func zipDirectory(w io.Writer, folder fs.FS, base string) error {
+func zipEntries(w io.Writer, folder fs.FS, base string, names []string) error {
 	archive := zip.NewWriter(w)
-	err := fs.WalkDir(folder, ".", func(name string, entry fs.DirEntry, err error) error {
+	addEntry := func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -229,9 +225,11 @@ func zipDirectory(w io.Writer, folder fs.FS, base string) error {
 		defer file.Close()
 		_, err = io.Copy(dst, file)
 		return err
-	})
-	if err != nil {
-		return err
+	}
+	for _, name := range names {
+		if err := fs.WalkDir(folder, name, addEntry); err != nil {
+			return err
+		}
 	}
 	return archive.Close()
 }

@@ -19,8 +19,10 @@ import (
 const uploadPrefix = ".indexer-upload-"
 
 type fileManager struct {
-	directory string
-	mu        sync.Mutex
+	directory    string
+	mu           sync.Mutex
+	lastTransfer *transferUndo
+	downloads    map[string]batchDownload
 }
 
 type fileEntry struct {
@@ -33,10 +35,15 @@ type fileEntry struct {
 func (m *fileManager) registerRoutes(router fiber.Router) {
 	router.Get("/files", m.route(m.list))
 	router.Get("/files/download", m.route(m.download))
+	router.Get("/files/downloads/:id", m.route(m.downloadSelection))
 	router.Get("/files/preview", m.route(m.preview))
 	router.Post("/files/upload", m.route(m.upload))
 	router.Post("/files/directories", m.route(m.createDirectory))
+	router.Post("/files/transfer", m.route(m.transfer))
+	router.Post("/files/transfer/undo", m.route(m.undoTransfer))
+	router.Post("/files/downloads", m.route(m.prepareDownload))
 	router.Patch("/files", m.route(m.rename))
+	router.Delete("/files/selection", m.route(m.removeSelection))
 	router.Delete("/files", m.route(m.remove))
 }
 

@@ -184,3 +184,183 @@ func TestLocalFilePreview(t *testing.T) {
 	}
 	preview("notes.txt", "", 415)
 }
+
+func TestLocalFileTransfer(t *testing.T) {
+	client := newTestClient(t)
+	response, _ := client.request(t, "POST", "/api/auth/register", `{"username":"owner","password":"transfer","confirmPassword":"transfer"}`)
+	if response.StatusCode != 200 {
+		t.Fatal(response.StatusCode)
+	}
+	for _, name := range []string{"source/资料/空文件夹", "target", "archive"} {
+		if err := os.MkdirAll(filepath.Join(client.filesDir, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"source/资料/内容.txt", "source/笔记.txt", "archive/笔记.txt"} {
+		if err := os.WriteFile(filepath.Join(client.filesDir, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply := func(kind, source, destination string, want int, names ...string) {
+		t.Helper()
+		body, err := json.Marshal(fileTransfer{Kind: kind, Source: source, Names: names})
+		if err != nil {
+			t.Fatal(err)
+		}
+		query := url.Values{"path": {destination}}.Encode()
+		resp, bodyText := client.request(t, "POST", "/api/files/transfer?"+query, string(body))
+		if resp.StatusCode != want {
+			t.Fatalf("%s to %s: got %d, want %d: %s", kind, destination, resp.StatusCode, want, bodyText)
+		}
+	}
+	assertFile := func(name, want string) {
+		t.Helper()
+		body, err := os.ReadFile(filepath.Join(client.filesDir, name))
+		if err != nil || string(body) != want {
+			t.Fatalf("%q = %q, %v", name, body, err)
+		}
+	}
+	apply("move", "source", "archive", 409, "资料", "笔记.txt")
+	assertFile("archive/笔记.txt", "archive/笔记.txt")
+	assertFile("source/资料/内容.txt", "source/资料/内容.txt")
+	apply("copy", "source", "archive", 409, "资料", "笔记.txt")
+	if _, err := os.Stat(filepath.Join(client.filesDir, "archive/资料")); !os.IsNotExist(err) {
+		t.Fatalf("a conflicting batch created a copy: %v", err)
+	}
+	apply("copy", "source", "target", 204, "资料", "笔记.txt")
+	assertFile("target/资料/内容.txt", "source/资料/内容.txt")
+	if info, err := os.Stat(filepath.Join(client.filesDir, "target/资料/空文件夹")); err != nil || !info.IsDir() {
+		t.Fatalf("empty directory was not copied: %v", err)
+	}
+	apply("move", ".", "source/资料", 400, "source")
+	apply("copy", ".", "source/资料", 400, "source")
+	apply("copy", "source", "source", 204, "笔记.txt")
+	apply("copy", "source", "source", 204, "笔记.txt")
+	assertFile("source/笔记 - 副本 2.txt", "source/笔记.txt")
+	apply("move", "target", ".", 204, "资料", "笔记.txt")
+	assertFile("资料/内容.txt", "source/资料/内容.txt")
+	assertFile("笔记.txt", "source/笔记.txt")
+	if items, err := os.ReadDir(filepath.Join(client.filesDir, "target")); err != nil || len(items) != 0 {
+		t.Fatalf("move left entries in the source: %v, %v", items, err)
+	}
+}
+
+func TestUndoLocalFileTransfer(t *testing.T) {
+	client := newTestClient(t)
+	request := func(method, route, input string, want int) *http.Response {
+		t.Helper()
+		resp, body := client.request(t, method, route, input)
+		if resp.StatusCode != want {
+			t.Fatalf("%s %s: got %d, want %d: %s", method, route, resp.StatusCode, want, body)
+		}
+		return resp
+	}
+	request("POST", "/api/auth/register", `{"username":"owner","password":"undo-test","confirmPassword":"undo-test"}`, 200)
+	for _, name := range []string{"source/folder", "target"} {
+		if err := os.MkdirAll(filepath.Join(client.filesDir, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(client.filesDir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("source/folder/in.txt", "nested")
+	write("source/out.txt", "original")
+	apply := func(kind, target string) string {
+		t.Helper()
+		input := `{"kind":"` + kind + `","source":"source","names":["folder","out.txt"]}`
+		resp := request("POST", "/api/files/transfer?path="+target, input, 204)
+		id := resp.Header.Get("X-File-Undo")
+		if id == "" {
+			t.Fatal("missing transfer undo ID")
+		}
+		return id
+	}
+	undo := func(id string, want int) {
+		t.Helper()
+		request("POST", "/api/files/transfer/undo", `{"id":"`+id+`"}`, want)
+	}
+
+	id := apply("copy", "source")
+	request("GET", "/api/files/download?path=source/out+-+%E5%89%AF%E6%9C%AC.txt", "", 200)
+	undo(id, 204)
+	undo(id, 410)
+	request("GET", "/api/files/download?path=source/out+-+%E5%89%AF%E6%9C%AC.txt", "", 404)
+	request("GET", "/api/files/download?path=source/out.txt", "", 200)
+
+	id = apply("copy", "target")
+	write("target/folder/in.txt", "edited after copying")
+	undo(id, 409)
+	request("GET", "/api/files/download?path=target/folder/in.txt", "", 200)
+	request("GET", "/api/files/download?path=target/out.txt", "", 200)
+	request("DELETE", "/api/files/selection?path=target", `{"names":["folder","out.txt"]}`, 204)
+
+	id = apply("move", "target")
+	write("source/out.txt", "new item at original path")
+	undo(id, 409)
+	request("GET", "/api/files?path=target/folder", "", 200)
+	request("GET", "/api/files?path=source/folder", "", 404)
+	request("DELETE", "/api/files?path=source/out.txt", "", 204)
+	undo(id, 204)
+	request("GET", "/api/files/download?path=source/folder/in.txt", "", 200)
+	request("GET", "/api/files/download?path=source/out.txt", "", 200)
+	request("GET", "/api/files/download?path=target/out.txt", "", 404)
+}
+
+func TestLocalFileBatchDownloadAndDelete(t *testing.T) {
+	client := newTestClient(t)
+	request := func(method, route, input string, want int) (*http.Response, string) {
+		t.Helper()
+		resp, body := client.request(t, method, route, input)
+		if resp.StatusCode != want {
+			t.Fatalf("%s %s: got %d, want %d: %s", method, route, resp.StatusCode, want, body)
+		}
+		return resp, body
+	}
+	request("POST", "/api/auth/register", `{"username":"owner","password":"batch-test","confirmPassword":"batch-test"}`, 200)
+	if err := os.MkdirAll(filepath.Join(client.filesDir, "资料", "empty"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"资料/nested.txt", "note #1.txt", "keep.txt"} {
+		if err := os.WriteFile(filepath.Join(client.filesDir, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	selection := `{"names":["资料","note #1.txt"]}`
+	_, body := request("POST", "/api/files/downloads", selection, 200)
+	var download struct{ URL string }
+	if err := json.Unmarshal([]byte(body), &download); err != nil || download.URL == "" {
+		t.Fatalf("invalid download link: %s", body)
+	}
+	response, body := request("GET", download.URL, "", 200)
+	if response.Header.Get("Content-Type") != "application/zip" {
+		t.Fatalf("unexpected archive content type: %s", response.Header.Get("Content-Type"))
+	}
+	archive, err := zip.NewReader(strings.NewReader(body), int64(len(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"资料/empty", "资料/nested.txt", "note #1.txt"} {
+		file, err := archive.Open(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file.Close()
+	}
+	if file, err := archive.Open("keep.txt"); err == nil {
+		file.Close()
+		t.Fatal("archive contains a file outside the selection")
+	}
+	request("GET", download.URL, "", 410)
+	request("DELETE", "/api/files/selection", `{"names":["资料","missing.txt"]}`, 404)
+	request("GET", "/api/files/download?path=%E8%B5%84%E6%96%99/nested.txt", "", 200)
+	request("DELETE", "/api/files/selection", selection, 204)
+	_, body = request("GET", "/api/files", "", 200)
+	var entries []fileEntry
+	if err := json.Unmarshal([]byte(body), &entries); err != nil || len(entries) != 1 || entries[0].Name != "keep.txt" {
+		t.Fatalf("unexpected listing after batch deletion: %s", body)
+	}
+}
