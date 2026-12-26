@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS sites (
 	name TEXT NOT NULL,
 	url TEXT NOT NULL,
 	category TEXT NOT NULL DEFAULT '',
-	icon TEXT NOT NULL DEFAULT ''
+	icon TEXT NOT NULL DEFAULT '',
+	position INTEGER NOT NULL DEFAULT 0
 );`
 
 type server struct {
@@ -75,6 +76,16 @@ func initializeSchema(db *sql.DB) error {
 			return err
 		}
 	}
+	var hasPosition bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('sites') WHERE name='position')").Scan(&hasPosition); err != nil {
+		return err
+	}
+	if !hasPosition {
+		// Legacy rows share position zero and retain their original descending ID order.
+		if _, err := tx.Exec("ALTER TABLE sites ADD COLUMN position INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -104,6 +115,7 @@ func (s server) app() *fiber.App {
 	private.Post("/auth/logout", s.logout)
 	private.Get("/sites", s.listSites)
 	private.Post("/sites", s.saveSite)
+	private.Put("/sites/order", s.orderSites)
 	private.Put("/sites/:id", s.saveSite)
 	private.Delete("/sites/:id", s.deleteSite)
 	private.Get("/sites/:id/icon", s.siteIcon)

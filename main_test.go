@@ -183,3 +183,47 @@ func TestLegacyPasswordVerification(t *testing.T) {
 		t.Fatal("legacy account must match its original password exactly")
 	}
 }
+
+func TestSiteOrder(t *testing.T) {
+	client := newTestClient(t)
+	request := func(method, path, body string, want int) string {
+		t.Helper()
+		resp, data := client.request(t, method, "/api/"+path, body)
+		if resp.StatusCode != want {
+			t.Fatalf("%s %s: got %d, want %d: %s", method, path, resp.StatusCode, want, data)
+		}
+		return data
+	}
+	check := func(want string) {
+		t.Helper()
+		var items []site
+		if err := json.Unmarshal([]byte(request("GET", "sites", "", 200)), &items); err != nil {
+			t.Fatal(err)
+		}
+		var got string
+		for _, item := range items {
+			got += item.Name
+		}
+		if got != want {
+			t.Fatalf("got %s, want %s", got, want)
+		}
+	}
+	request("PUT", "sites/order", "[]", 401)
+	request("POST", "auth/register", `{"username":"owner","password":"order-test","confirmPassword":"order-test"}`, 200)
+	add := func(name string) {
+		request("POST", "sites", `{"name":"`+name+`","url":"https://example.org"}`, 201)
+	}
+	add("A")
+	add("B")
+	add("C")
+	check("ABC")
+	request("PUT", "sites/order", "[3,1,2]", 204)
+	check("CAB")
+	request("PUT", "sites/order", "[1,1,3]", 400)
+	request("PUT", "sites/order", "[1,2,9]", 409)
+	request("PUT", "sites/order", "[1,2]", 409)
+	check("CAB")
+	request("DELETE", "sites/1", "", 204)
+	add("D")
+	check("CBD")
+}

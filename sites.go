@@ -28,7 +28,7 @@ func siteError(err error) error {
 }
 
 func (s server) listSites(c fiber.Ctx) error {
-	rows, err := s.db.Query("SELECT id,name,url,category,icon FROM sites ORDER BY id DESC")
+	rows, err := s.db.Query("SELECT id,name,url,category,icon FROM sites ORDER BY position, id DESC")
 	if err != nil {
 		return err
 	}
@@ -117,7 +117,7 @@ func (s server) saveSite(c fiber.Ctx) error {
 	item.Icon = uploaded
 	var old string
 	if c.Method() == "POST" {
-		err = tx.QueryRow("INSERT INTO sites(name,url,category,icon) VALUES(?,?,?,?) RETURNING id", item.Name, item.URL, item.Category, item.Icon).Scan(&item.ID)
+		err = tx.QueryRow("INSERT INTO sites(name,url,category,icon,position) SELECT ?,?,?,?,COALESCE(MAX(position),0)+1 FROM sites RETURNING id", item.Name, item.URL, item.Category, item.Icon).Scan(&item.ID)
 	} else {
 		item.ID, err = strconv.ParseInt(c.Params("id"), 10, 64)
 		if err != nil {
@@ -157,5 +157,51 @@ func (s server) deleteSite(c fiber.Ctx) error {
 		return siteError(err)
 	}
 	s.removeIcon(old)
+	return c.SendStatus(204)
+}
+
+func (s server) orderSites(c fiber.Ctx) error {
+	var ids []int64
+	if err := c.Bind().JSON(&ids); err != nil || ids == nil {
+		return fiber.NewError(400, "网站信息格式有误")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var count int
+	if err := tx.QueryRow("SELECT COUNT(*) FROM sites").Scan(&count); err != nil {
+		return err
+	}
+	if count != len(ids) {
+		return fiber.NewError(409, "收藏列表已更改，请刷新后重试")
+	}
+	stmt, err := tx.Prepare("UPDATE sites SET position=? WHERE id=?")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	seen := make(map[int64]bool, count)
+	for i, id := range ids {
+		if seen[id] {
+			return fiber.NewError(400, "网站信息格式有误")
+		}
+		seen[id] = true
+		result, err := stmt.Exec(i+1, id)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return fiber.NewError(409, "收藏列表已更改，请刷新后重试")
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
 	return c.SendStatus(204)
 }
