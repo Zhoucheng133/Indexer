@@ -21,7 +21,7 @@ go run .
 ```sh
 docker run -d --name indexer \
 --restart unless-stopped \
--p 127.0.0.1:3000:3000 \
+-p 3000:3000 \
 -v indexer-db:/app/db \
 -v indexer-data:/app/data \
 zhouc1230/indexer:latest
