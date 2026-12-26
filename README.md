@@ -20,14 +20,18 @@ go run .
 
 ```sh
 docker run -d --name indexer \
---restart unless-stopped \
--p 3000:3000 \
--v indexer-db:/app/db \
--v indexer-data:/app/data \
-zhouc1230/indexer:latest
+  --restart unless-stopped \
+  --network host \
+  -e LISTEN_ADDR=0.0.0.0:3000 \
+  -v /opt/indexer/db:/app/db \
+  -v /home:/app/data \
+  zhouc1230/indexer:latest
 ```
 
-打开 <http://localhost:3000>。两个命名卷分别保存数据库与网站图标、用户文件。默认不会导入宿主机已有数据。若改为挂载已有目录，请确保容器用户（UID/GID 均为 10001）有读写权限。
+在局域网内打开 `http://宿主机IP:3000`，首次访问时创建账户。host 网络模式会忽略 `-p` 端口映射，修改端口请调整 `LISTEN_ADDR`。
+
+- `/opt/indexer/db` 保存数据库和网站图标。将它放在文件管理目录之外，可避免通过网页误删数据库。
+- `/home` 是网页文件管理器的根目录。若只需管理部分文件，请将它换成对应的子目录。
 
 ## 本地文件
 
